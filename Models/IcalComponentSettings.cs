@@ -11,6 +11,7 @@ public class IcalComponentSettings : INotifyPropertyChanged
     private int _extraInfoType;
     private bool _isCountdownEnabled;
     private int _countdownSeconds = 60;
+    private bool _isNonExactCountdownEnabled;
     private bool _hideFinishedEvents;
     private bool _showProgressBar = true;
     private bool _showPlaceholderOnEmpty = true;
@@ -26,6 +27,7 @@ public class IcalComponentSettings : INotifyPropertyChanged
     public int ExtraInfoType { get => _extraInfoType; set { if (value == _extraInfoType) return; _extraInfoType = value; OnPropertyChanged(); } }
     public bool IsCountdownEnabled { get => _isCountdownEnabled; set { if (value == _isCountdownEnabled) return; _isCountdownEnabled = value; OnPropertyChanged(); } }
     public int CountdownSeconds { get => _countdownSeconds; set { if (value == _countdownSeconds) return; _countdownSeconds = value; OnPropertyChanged(); } }
+    public bool IsNonExactCountdownEnabled { get => _isNonExactCountdownEnabled; set { if (value == _isNonExactCountdownEnabled) return; _isNonExactCountdownEnabled = value; OnPropertyChanged(); } }
     public bool HideFinishedEvents { get => _hideFinishedEvents; set { if (value == _hideFinishedEvents) return; _hideFinishedEvents = value; OnPropertyChanged(); } }
     public bool ShowProgressBar { get => _showProgressBar; set { if (value == _showProgressBar) return; _showProgressBar = value; OnPropertyChanged(); } }
     public bool ShowPlaceholderOnEmpty { get => _showPlaceholderOnEmpty; set { if (value == _showPlaceholderOnEmpty) return; _showPlaceholderOnEmpty = value; OnPropertyChanged(); } }

@@ -556,17 +556,34 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
             ctrl.ProgressBar.IsVisible = isCurrent && S.ShowProgressBar;
             ctrl.ProgressBar.Value = isCurrent && totalSec > 0 ? Math.Clamp(elapsedSec / totalSec, 0, 1) : (isPast ? 1 : 0);
 
-            ctrl.TimeBlock.Text = isCurrent
-                ? S.ExtraInfoType switch
-                {
-                    0 => $"{evt.Start:HH:mm}-{evt.End:HH:mm}",
-                    1 => Fmt(TimeSpan.FromSeconds(elapsedSec)),
-                    2 => $"-{Fmt(TimeSpan.FromSeconds(leftSec))}",
-                    3 => Fmt(evt.End - evt.Start),
-                    4 => totalSec > 0 ? $"{elapsedSec / totalSec:P0}" : "100%",
-                    _ => $"{evt.Start:HH:mm}-{evt.End:HH:mm}"
-                }
-                : $"{evt.Start:HH:mm}";
+            // 倒计时模式：对标 ClassIsland 的 MasterTabIndex 切换
+            var inCountdown = S.IsCountdownEnabled && leftSec > 0 && leftSec <= S.CountdownSeconds;
+            if (inCountdown)
+            {
+                ctrl.TimeBlock.IsVisible = false;
+                ctrl.CountdownBg.IsVisible = true;
+                ctrl.CountdownBorder.IsVisible = true;
+                ctrl.CountdownText.Text = S.IsNonExactCountdownEnabled
+                    ? $"<{S.CountdownSeconds / 60}分{S.CountdownSeconds % 60:D2}秒"
+                    : $"-{(int)leftSec}s";
+            }
+            else
+            {
+                ctrl.TimeBlock.IsVisible = S.ShowExtraInfoOnTimePoint || !isCurrent;
+                ctrl.CountdownBg.IsVisible = false;
+                ctrl.CountdownBorder.IsVisible = false;
+                ctrl.TimeBlock.Text = isCurrent
+                    ? S.ExtraInfoType switch
+                    {
+                        0 => $"{evt.Start:HH:mm}-{evt.End:HH:mm}",
+                        1 => Fmt(TimeSpan.FromSeconds(elapsedSec)),
+                        2 => $"-{Fmt(TimeSpan.FromSeconds(leftSec))}",
+                        3 => Fmt(evt.End - evt.Start),
+                        4 => totalSec > 0 ? $"{elapsedSec / totalSec:P0}" : "100%",
+                        _ => $"{evt.Start:HH:mm}-{evt.End:HH:mm}"
+                    }
+                    : $"{evt.Start:HH:mm}";
+            }
         }
 
         // 更新空闲行显示
@@ -589,15 +606,18 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
             // 详细模式：更新时间文字和进度条
             if (_idleTimeBlock != null)
             {
-                _idleTimeBlock.Text = S.ExtraInfoType switch
-                {
-                    0 => $"{_idleGapStart:HH:mm}-{_idleGapEnd:HH:mm}",
-                    1 => Fmt(TimeSpan.FromSeconds(elapsedSec)),
-                    2 => $"-{Fmt(TimeSpan.FromSeconds(leftSec))}",
-                    3 => Fmt(_idleGapEnd - _idleGapStart),
-                    4 => totalSec > 0 ? $"{progress:P0}" : "100%",
-                    _ => $"{_idleGapStart:HH:mm}-{_idleGapEnd:HH:mm}"
-                };
+                var inCountdown = S.IsCountdownEnabled && leftSec > 0 && leftSec <= S.CountdownSeconds;
+                _idleTimeBlock.Text = inCountdown
+                    ? $"-{(int)leftSec}s"
+                    : S.ExtraInfoType switch
+                    {
+                        0 => $"{_idleGapStart:HH:mm}-{_idleGapEnd:HH:mm}",
+                        1 => Fmt(TimeSpan.FromSeconds(elapsedSec)),
+                        2 => $"-{Fmt(TimeSpan.FromSeconds(leftSec))}",
+                        3 => Fmt(_idleGapEnd - _idleGapStart),
+                        4 => totalSec > 0 ? $"{progress:P0}" : "100%",
+                        _ => $"{_idleGapStart:HH:mm}-{_idleGapEnd:HH:mm}"
+                    };
             }
             if (_idleProgressBar != null && _idleProgressBar.IsVisible)
             {
@@ -659,6 +679,35 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
 
         var extraInfoPanel = new Panel { Margin = new Thickness(6, 0, 0, 0) };
         extraInfoPanel.Children.Add(timeBlock);
+
+        // 倒计时框（accent 色边框 + 背景，对标 ClassIsland 的 MasterTabIndex==1 状态）
+        var countdownBg = new Border
+        {
+            CornerRadius = new CornerRadius(4),
+            IsVisible = false
+        };
+        countdownBg.Bind(Border.BackgroundProperty, Application.Current!
+            .GetResourceObservable("AccentFillColorTertiaryBrush").ToBinding());
+        countdownBg.Opacity = 0.3;
+
+        var countdownBox = new Border
+        {
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(8, 2),
+            IsVisible = false
+        };
+        countdownBox.Bind(Border.BorderBrushProperty, Application.Current!
+            .GetResourceObservable("AccentFillColorDefaultBrush").ToBinding());
+
+        var countdownText = new TextBlock();
+        countdownText.SetValue(TextBlock.FontSizeProperty,
+            (appResources?.TryGetValue("MainWindowBodyFontSize", out var fs3) == true ? fs3 as double? : null) ?? 14.0);
+
+        countdownBox.Child = countdownText;
+        extraInfoPanel.Children.Add(countdownBg);
+        extraInfoPanel.Children.Add(countdownBox);
+
         row.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Stretch, Children = { extraInfoPanel } });
         row.Children.Add(new Border { Width = 16 });
         root.Children.Add(row);
@@ -676,7 +725,11 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
         canvas.Children.Add(progress);
         root.Children.Add(canvas);
 
-        return new EventRowControls { Root = root, TitleBlock = titleBlock, TimeBlock = timeBlock, ProgressBar = progress };
+        return new EventRowControls
+        {
+            Root = root, TitleBlock = titleBlock, TimeBlock = timeBlock,
+            CountdownBg = countdownBg, CountdownBorder = countdownBox, CountdownText = countdownText, ProgressBar = progress
+        };
     }
 
     private static void SetDimColor(TextBlock tb, bool dim)
@@ -697,5 +750,8 @@ internal class EventRowControls
     public Grid Root { get; set; } = null!;
     public TextBlock TitleBlock { get; set; } = null!;
     public TextBlock TimeBlock { get; set; } = null!;
+    public Border CountdownBg { get; set; } = null!;
+    public Border CountdownBorder { get; set; } = null!;
+    public TextBlock CountdownText { get; set; } = null!;
     public ProgressBar ProgressBar { get; set; } = null!;
 }

@@ -36,6 +36,8 @@
                             <TextBlock Text="倒计时阈值（秒）:" VerticalAlignment="Center"/>
                             <NumericUpDown x:Name="NumCountdownSec" Minimum="1" Maximum="3600" Width="100"/>
                         </StackPanel>
+                        <CheckBox x:Name="ChkNonExactCountdown" Content="使用模糊倒计时（小于阈值时显示 &lt;1分00秒）"
+                                  IsVisible="{Binding #ChkCountdown.IsChecked}"/>
                     </StackPanel>
                 </fa:SettingsExpander.Footer>
             </fa:SettingsExpander>

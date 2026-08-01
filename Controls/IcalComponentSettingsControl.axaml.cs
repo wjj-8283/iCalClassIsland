@@ -21,6 +21,7 @@ public partial class IcalComponentSettingsControl : ComponentBase<IcalComponentS
         CmbTomorrowMode.SelectedIndex = s.TomorrowShowMode;
         ChkCountdown.IsChecked = s.IsCountdownEnabled;
         NumCountdownSec.Value = s.CountdownSeconds;
+        ChkNonExactCountdown.IsChecked = s.IsNonExactCountdownEnabled;
         ChkProgress.IsChecked = s.ShowProgressBar;
         ChkHideFinished.IsChecked = s.HideFinishedEvents;
         NumSpacing.Value = (decimal)s.ScheduleSpacing;
@@ -36,6 +37,7 @@ public partial class IcalComponentSettingsControl : ComponentBase<IcalComponentS
         CmbTomorrowMode.SelectionChanged += (_, _) => s.TomorrowShowMode = CmbTomorrowMode.SelectedIndex;
         ChkCountdown.IsCheckedChanged += (_, _) => { s.IsCountdownEnabled = ChkCountdown.IsChecked == true; PnlCountdownSec.IsVisible = s.IsCountdownEnabled; };
         NumCountdownSec.ValueChanged += (_, _) => s.CountdownSeconds = (int)(NumCountdownSec.Value ?? 60);
+        ChkNonExactCountdown.IsCheckedChanged += (_, _) => s.IsNonExactCountdownEnabled = ChkNonExactCountdown.IsChecked == true;
         ChkProgress.IsCheckedChanged += (_, _) => s.ShowProgressBar = ChkProgress.IsChecked == true;
         ChkHideFinished.IsCheckedChanged += (_, _) => s.HideFinishedEvents = ChkHideFinished.IsChecked == true;
         NumSpacing.ValueChanged += (_, _) => s.ScheduleSpacing = (double)NumSpacing.Value;
