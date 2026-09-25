@@ -22,6 +22,7 @@ public partial class IcalService
 
     /// <summary>每个数据源的原始文本缓存（按文件路径索引）</summary>
     private readonly Dictionary<string, CachedFileData> _textCache = [];
+    private readonly object _cacheLock = new();
     private DateTime _cacheDate;
 
     private sealed class CachedFileData
@@ -30,6 +31,8 @@ public partial class IcalService
         public string RawText { get; set; } = "";
         /// <summary>文件最后写入时间（本地文件）或 DateTime.MinValue（web URL）</summary>
         public DateTime LastWriteTime { get; set; }
+        /// <summary>原始文本对应的解析结果，原始文本未变化时复用，避免重复解析</summary>
+        public List<IcalCalendarEvent>? ParsedEvents { get; set; }
     }
 
     /// <summary>
@@ -39,22 +42,26 @@ public partial class IcalService
     {
         var isWeb = IsWebUrl(path);
         var lastWrite = isWeb ? DateTime.MinValue : File.GetLastWriteTime(path);
+        var today = DateTime.Now.Date;
 
-        // 日期变了，清空缓存
-        if (_cacheDate.Date != DateTime.Now.Date)
+        lock (_cacheLock)
         {
-            _textCache.Clear();
-            _cacheDate = DateTime.Now;
+            // 日期变了，清空缓存
+            if (_cacheDate.Date != today)
+            {
+                _textCache.Clear();
+                _cacheDate = DateTime.Now;
+            }
+
+            // 命中缓存
+            if (_textCache.TryGetValue(path, out var cached) &&
+                (isWeb || cached.LastWriteTime == lastWrite))
+            {
+                return cached.RawText;
+            }
         }
 
-        // 命中缓存
-        if (_textCache.TryGetValue(path, out var cached) &&
-            (isWeb || cached.LastWriteTime == lastWrite))
-        {
-            return cached.RawText;
-        }
-
-        // 获取内容
+        // 获取内容（I/O 不持锁）
         string? rawText;
         if (isWeb)
         {
@@ -68,10 +75,45 @@ public partial class IcalService
 
         if (rawText != null)
         {
-            _textCache[path] = new CachedFileData { RawText = rawText, LastWriteTime = lastWrite };
+            lock (_cacheLock)
+            {
+                _textCache[path] = new CachedFileData { RawText = rawText, LastWriteTime = lastWrite };
+            }
         }
 
         return rawText;
+    }
+
+    /// <summary>
+    /// 获取数据源的解析结果。原始文本没有变化时直接复用上次的解析结果，
+    /// 避免每次刷新都对整个 iCal 文件重新解析（解析结果按文件 + 最后写入时间缓存）。
+    /// </summary>
+    private List<IcalCalendarEvent>? GetParsedEvents(string path)
+    {
+        var rawText = GetRawText(path);
+        if (rawText == null)
+            return null;
+
+        lock (_cacheLock)
+        {
+            if (_textCache.TryGetValue(path, out var cached) &&
+                cached.ParsedEvents != null &&
+                ReferenceEquals(cached.RawText, rawText))
+            {
+                return cached.ParsedEvents;
+            }
+        }
+
+        var events = ParseIcalEvents(rawText);
+
+        lock (_cacheLock)
+        {
+            // 仅在原始文本没有被并发替换时写入，避免缓存错配
+            if (_textCache.TryGetValue(path, out var cached) && ReferenceEquals(cached.RawText, rawText))
+                cached.ParsedEvents ??= events;
+        }
+
+        return events;
     }
 
     public IcalService(ILogger<IcalService> logger)
@@ -132,11 +174,10 @@ public partial class IcalService
 
         try
         {
-            var rawText = GetRawText(icalFilePath);
-            if (rawText == null)
+            var allEvents = GetParsedEvents(icalFilePath);
+            if (allEvents == null)
                 return [];
 
-            var allEvents = ParseIcalEvents(rawText);
             return allEvents
                 .Where(e => !e.IsAllDay && IsEventOnDate(e, now.Date))
                 .OrderBy(e => e.Start)
@@ -162,11 +203,10 @@ public partial class IcalService
 
         try
         {
-            var rawText = GetRawText(icalFilePath);
-            if (rawText == null)
+            var allEvents = GetParsedEvents(icalFilePath);
+            if (allEvents == null)
                 return [];
 
-            var allEvents = ParseIcalEvents(rawText);
             return allEvents
                 .Where(e => !e.IsAllDay && e.Start < to && e.End > from)
                 .OrderBy(e => e.Start)
@@ -213,7 +253,7 @@ public partial class IcalService
         // 尝试从远程获取
         try
         {
-            var response = _httpClient.GetAsync(url).GetAwaiter().GetResult();
+            using var response = _httpClient.GetAsync(url).GetAwaiter().GetResult();
             if (response.IsSuccessStatusCode)
             {
                 var content = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
@@ -253,7 +293,7 @@ public partial class IcalService
 
         try
         {
-            var response = _httpClient.GetAsync(url).GetAwaiter().GetResult();
+            using var response = _httpClient.GetAsync(url).GetAwaiter().GetResult();
             if (response.IsSuccessStatusCode)
             {
                 var content = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
@@ -295,6 +335,11 @@ public partial class IcalService
         {
             _remoteStatus.Remove(url);
         }
+
+        lock (_cacheLock)
+        {
+            _textCache.Remove(url);
+        }
     }
 
     /// <summary>
@@ -322,7 +367,10 @@ public partial class IcalService
     }
     public Task RefreshAsync(string icalFilePath, DateTime now)
     {
-        _textCache.Remove(icalFilePath);
+        lock (_cacheLock)
+        {
+            _textCache.Remove(icalFilePath);
+        }
         return Task.Run(() => GetTodayEvents(icalFilePath, now));
     }
 

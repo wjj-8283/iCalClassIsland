@@ -21,14 +21,17 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
 {
     private readonly IExactTimeService _exactTimeService;
     private readonly ILessonsService _lessonsService;
-    private int _tickCounter;
     private List<IcalCalendarEvent> _todayEvents = [];
     private List<IcalCalendarEvent> _tomorrowEvents = [];
     private bool _showingTomorrow;
     private DateTime _lastDate;
+    private DateTime _lastRefreshTime = DateTime.MinValue;
+    private bool _allEndedHandled; // 当天日程结束后是否已刷新过（避免每 tick 都刷新）
     private int _refreshVersion; // 用于丢弃过时的异步刷新结果
 
     private readonly Dictionary<IcalCalendarEvent, EventRowControls> _rowControls = [];
+    /// <summary>行内所有绑定，重建 / 卸载时释放（否则绑定会永久挂在 Application 资源事件上，导致控件无法回收）</summary>
+    private readonly List<IDisposable> _rowBindings = [];
     private Grid? _idleRow;
     private TextBlock? _idleTimeBlock;
     private ProgressBar? _idleProgressBar;
@@ -77,35 +80,50 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
         var plugin = IAppHost.TryGetService<Plugin>();
         if (plugin != null) plugin.ConfigChanged -= OnConfigChanged;
         if (Settings is INotifyPropertyChanged npc) npc.PropertyChanged -= OnSettingsChanged;
+
+        _debounceCts?.Cancel();
+        _debounceCts?.Dispose();
+        _debounceCts = null;
+        DisposeRowBindings();
     }
 
     // ---- 事件订阅（仿照 ScheduleComponent） ----
 
-    /// <summary>主循环回调：50ms 更新显示 + 定期刷新</summary>
+    /// <summary>主循环回调：50ms 更新显示 + 按设置的间隔刷新数据</summary>
     private void OnPostMainTimerTicked(object? s, EventArgs e)
     {
-        _tickCounter++;
         var now = _exactTimeService.GetCurrentLocalDateTime();
-        var dayChanged = now.Date != _lastDate;
 
-        if (dayChanged || _tickCounter % 600 == 0)
+        // 日期变更：立即重新读取数据源
+        if (now.Date != _lastDate)
         {
             _lastDate = now.Date;
+            _allEndedHandled = false;
             _ = RefreshEventsAsync();
             return;
         }
-        // 无事件时降低刷新频率：每 5 分钟检查一次（6000 ticks × 50ms = 300s）
-        if (_todayEvents.Count == 0 && _tickCounter % 6000 == 0)
+
+        // 按「自动刷新间隔」定期重新读取数据源（解析结果有缓存，数据未变化时开销很小）
+        if (now - _lastRefreshTime >= GetRefreshInterval())
         {
             _ = RefreshEventsAsync();
             return;
         }
+
+        var allEnded = _todayEvents.Count > 0 && _todayEvents.All(e => now >= e.End);
+
+        // 当天日程刚全部结束时刷新一次：用于切换到「明天」显示并重新读取数据源
+        if (allEnded && !_showingTomorrow && !_allEndedHandled)
+        {
+            _allEndedHandled = true;
+            _ = RefreshEventsAsync();
+            return;
+        }
+        if (!allEnded)
+            _allEndedHandled = false;
+
         if (_todayEvents.Count > 0 || (_showingTomorrow && _tomorrowEvents.Count > 0))
-        {
             UpdateDisplay();
-            if (!_showingTomorrow && _todayEvents.All(e => now >= e.End))
-                _ = RefreshEventsAsync();
-        }
     }
 
     /// <summary>状态变化回调（放学等）</summary>
@@ -120,13 +138,32 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
     private void ScheduleRefresh()
     {
         _debounceCts?.Cancel();
-        _debounceCts = new CancellationTokenSource();
-        var token = _debounceCts.Token;
-        Task.Delay(300, token).ContinueWith(_ =>
+        _debounceCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _debounceCts = cts;
+        _ = DebouncedRefreshAsync(cts.Token);
+    }
+
+    private async Task DebouncedRefreshAsync(CancellationToken token)
+    {
+        try
         {
-            if (!token.IsCancellationRequested)
-                _ = RefreshEventsAsync();
-        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+            await Task.Delay(300, token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (!token.IsCancellationRequested)
+            await RefreshEventsAsync();
+    }
+
+    /// <summary>「自动刷新间隔」设置（分钟），最小 1 分钟</summary>
+    private TimeSpan GetRefreshInterval()
+    {
+        var minutes = IAppHost.TryGetService<Plugin>()?.PluginSettings?.RefreshIntervalMinutes ?? 5;
+        return TimeSpan.FromMinutes(minutes < 1 ? 1 : minutes);
     }
 
     private void OnConfigChanged() => ScheduleRefresh();
@@ -144,6 +181,7 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
         var version = Interlocked.Increment(ref _refreshVersion);
         var now = _exactTimeService.GetCurrentLocalDateTime();
         _lastDate = now.Date;
+        _lastRefreshTime = now;
 
         var svc = IAppHost.TryGetService<IcalService>();
         var paths = IAppHost.TryGetService<Plugin>()?.PluginSettings?.IcalFilePaths ?? [];
@@ -268,8 +306,34 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
 
     // ---- UI 构建 ----
 
+    /// <summary>
+    /// 记录动态创建的绑定。Avalonia 的绑定表达式只有在被显式释放时才会解除对数据源的订阅，
+    /// 而这些绑定订阅的是 Application 级别的资源变更事件（长期存活）。
+    /// 如果不释放，绑定表达式会一直持有 ValueStore 与目标控件，导致每次重建的整行控件都无法被 GC 回收。
+    /// </summary>
+    private void TrackBinding(IDisposable? binding)
+    {
+        if (binding != null)
+            _rowBindings.Add(binding);
+    }
+
+    private void DisposeRowBindings()
+    {
+        foreach (var binding in _rowBindings)
+        {
+            try { binding.Dispose(); }
+            catch { /* 释放失败不应影响界面 */ }
+        }
+        _rowBindings.Clear();
+    }
+
     private void RebuildEventRows()
     {
+        // 先把旧行移出可视树，再释放它们的绑定（绑定不释放会永久驻留，导致行控件无法回收）
+        EventRow.Children.Clear();
+        EventRow.ColumnDefinitions.Clear();
+        DisposeRowBindings();
+
         _rowControls.Clear();
         _idleRow = null;
         _idleTimeBlock = null;
@@ -277,8 +341,6 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
         _idleBarTrack = null;
         _idleBarFill = null;
         _idlePctText = null;
-        EventRow.Children.Clear();
-        EventRow.ColumnDefinitions.Clear();
 
         var events = _showingTomorrow ? _tomorrowEvents : _todayEvents;
         var spacing = S.ScheduleSpacing;
@@ -394,7 +456,7 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
             Margin = new Thickness(0, 0, 0, 0)
         };
         progress.SetValue(Avalonia.Controls.Canvas.BottomProperty, 0.0);
-        progress.Bind(ProgressBar.WidthProperty, new Avalonia.Data.Binding("Bounds.Width") { Source = canvas, Mode = Avalonia.Data.BindingMode.OneWay });
+        TrackBinding(progress.Bind(ProgressBar.WidthProperty, new Avalonia.Data.Binding("Bounds.Width") { Source = canvas, Mode = Avalonia.Data.BindingMode.OneWay }));
         canvas.Children.Add(progress);
         root.Children.Add(canvas);
         _idleProgressBar = progress;
@@ -426,18 +488,18 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
                 Padding = new Thickness(8, 2),
                 CornerRadius = new CornerRadius(16)
             };
-            badge.Bind(Border.BackgroundProperty, Application.Current!
+            TrackBinding(badge.Bind(Border.BackgroundProperty, Application.Current!
                 .GetResourceObservable("AccentFillColorDefaultBrush")
-                .ToBinding());
+                .ToBinding()));
 
             var label = new TextBlock
             {
                 Text = "今天",
                 Margin = new Thickness(0, 1, 0, -1)
             };
-            label.Bind(TextBlock.ForegroundProperty, Application.Current!
+            TrackBinding(label.Bind(TextBlock.ForegroundProperty, Application.Current!
                 .GetResourceObservable("TextOnAccentFillColorPrimaryBrush")
-                .ToBinding());
+                .ToBinding()));
 
             badge.Child = label;
             root.Children.Add(badge);
@@ -482,8 +544,8 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center
         };
-        fill.Bind(Border.BackgroundProperty, Application.Current!
-            .GetResourceObservable("AccentFillColorDefaultBrush").ToBinding());
+        TrackBinding(fill.Bind(Border.BackgroundProperty, Application.Current!
+            .GetResourceObservable("AccentFillColorDefaultBrush").ToBinding()));
         barContainer.Children.Add(fill);
         _idleBarFill = fill;
         Grid.SetRow(barContainer, 0);
@@ -686,8 +748,8 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
             CornerRadius = new CornerRadius(4),
             IsVisible = false
         };
-        countdownBg.Bind(Border.BackgroundProperty, Application.Current!
-            .GetResourceObservable("AccentFillColorTertiaryBrush").ToBinding());
+        TrackBinding(countdownBg.Bind(Border.BackgroundProperty, Application.Current!
+            .GetResourceObservable("AccentFillColorTertiaryBrush").ToBinding()));
         countdownBg.Opacity = 0.3;
 
         var countdownBox = new Border
@@ -697,8 +759,8 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
             Padding = new Thickness(8, 2),
             IsVisible = false
         };
-        countdownBox.Bind(Border.BorderBrushProperty, Application.Current!
-            .GetResourceObservable("AccentFillColorDefaultBrush").ToBinding());
+        TrackBinding(countdownBox.Bind(Border.BorderBrushProperty, Application.Current!
+            .GetResourceObservable("AccentFillColorDefaultBrush").ToBinding()));
 
         var countdownText = new TextBlock();
         countdownText.SetValue(TextBlock.FontSizeProperty,
@@ -721,7 +783,7 @@ public partial class IcalComponent : ComponentBase<IcalComponentSettings>
             Margin = new Thickness(0, 0, 0, 0)
         };
         progress.SetValue(Avalonia.Controls.Canvas.BottomProperty, 0.0);
-        progress.Bind(ProgressBar.WidthProperty, new Avalonia.Data.Binding("Bounds.Width") { Source = canvas, Mode = Avalonia.Data.BindingMode.OneWay });
+        TrackBinding(progress.Bind(ProgressBar.WidthProperty, new Avalonia.Data.Binding("Bounds.Width") { Source = canvas, Mode = Avalonia.Data.BindingMode.OneWay }));
         canvas.Children.Add(progress);
         root.Children.Add(canvas);
 
